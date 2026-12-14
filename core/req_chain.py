@@ -10,6 +10,7 @@ from . import req_log as L
 from . import req_records as R
 from . import req_txlog as TX
 from . import req_state as S
+from .ft_pre_context import read_pre_context, original_pre_contract, read_batch_header
 
 from .req_v2_crypto import (
     baby_is_on_curve,
@@ -555,43 +556,63 @@ def build_v2_cids_from_pre_partials(
         _indices_req,
     ) = request_tuple
 
-    (
-        file_id_b,
-        data_owner_b,
-        data_id_b,
-        ts_b,
-        n_ida,
-        t_ida,
-        key_epoch_b,
-        cid_indices_batch,
-    ) = dv.functions.getBatch(int(batch_id)).call()
+    supported, context = read_pre_context(acl, dv, request_id)
+    if supported:
+        if context is None:
+            return False
+        if int(context['epoch']) != int(key_epoch_req):
+            raise ValueError('Funded PRE epoch differs from the request')
+        telg_v2 = original_pre_contract(telg_v2, acl, dv, context)
+        header = read_batch_header(dv, batch_id)
+        if bytes(header['fileId']) != bytes(file_id):
+            raise ValueError('Funded PRE batch origin differs')
+        file_id_b, data_owner_b, data_id_b, ts_b = (header[name] for name in ('fileId', 'dataOwner', 'dataId', 'ts'))
+        n_ida, t_ida, key_epoch_b = (int(header[name]) for name in ('n', 't', 'keyEpoch'))
+        cid_indices_batch = [int(index) for index in _indices_req]
+        if not cid_indices_batch:
+            raise ValueError('Funded PRE has no ciphertext selection')
+        required_t, share_version = int(context['threshold']), int(context['version'])
+    else:
+        (
+            file_id_b,
+            data_owner_b,
+            data_id_b,
+            ts_b,
+            n_ida,
+            t_ida,
+            key_epoch_b,
+            cid_indices_batch,
+        ) = dv.functions.getBatch(int(batch_id)).call()
 
-    (
-        key_exists,
-        finalized,
-        _owner,
-        required_t,
-        _n_guardians,
-        v2_key_epoch,
-        share_version,
-        _pkx,
-        _pky,
-    ) = coordinator_v2.functions.getV2Key(file_id).call()
+        (
+            key_exists,
+            finalized,
+            _owner,
+            required_t,
+            _n_guardians,
+            v2_key_epoch,
+            share_version,
+            _pkx,
+            _pky,
+        ) = coordinator_v2.functions.getV2Key(file_id).call()
 
-    if not key_exists or not finalized or int(v2_key_epoch) != int(key_epoch_req):
-        L.log("[REQ-V2] ZKDKG_V2 key is not finalized for this request.")
-        return False
+        if not key_exists or not finalized or int(v2_key_epoch) != int(key_epoch_req):
+            L.log("[REQ-V2] ZKDKG_V2 key is not finalized for this request.")
+            return False
 
     S.current_n = int(n_ida)
     S.current_t = int(t_ida)
     S.current_file_ext = ""
 
     # Try batch partials first (single shared point per request), fall back to per-CID
-    batch_c1_exists = False
-    try:
-        batch_c1_exists, _batch_c1x, _batch_c1y = dv.functions.getV2BatchC1(int(batch_id)).call()
-    except Exception:
-        pass
+    if supported:
+        batch_c1_exists, _batch_c1x, _batch_c1y = dv.functions.getAccessRequestC1(int(request_id)).call()
+    else:
+        batch_c1_exists = False
+        try:
+            batch_c1_exists, _batch_c1x, _batch_c1y = dv.functions.getV2BatchC1(int(batch_id)).call()
+        except Exception:
+            pass
 
     batch_partial_sets: list[dict] = []
     if batch_c1_exists:
@@ -723,8 +744,9 @@ def build_reenc_cids_from_pre_partials(request_id: int) -> bool:
         L.log(f"[REQ-Aggregator] Access request {request_id} does not exist.")
         return False
 
+    supported, context = read_pre_context(acl, dv, request_id)
     try:
-        mode = int(acl.functions.getFilePolicyMode(file_id).call())
+        mode = 1 if supported and context is not None else int(acl.functions.getFilePolicyMode(file_id).call())
     except Exception:
         mode = 0
 
@@ -733,11 +755,11 @@ def build_reenc_cids_from_pre_partials(request_id: int) -> bool:
         telg_v2_json = getattr(C.config, "TELG_V2_JSON", "")
         coord_address = getattr(C.config, "ZKDKG_COORDINATOR_V2_ADDRESS", "")
         coord_json = getattr(C.config, "ZKDKG_COORDINATOR_V2_JSON", "")
-        if not telg_v2_address or not telg_v2_json or not coord_address or not coord_json:
+        if not telg_v2_address or not telg_v2_json or (not context and (not coord_address or not coord_json)):
             L.log("[REQ-V2] TElGv2 or ZkDkgCoordinatorV2 config is missing.")
             return False
         telg_v2 = C.load_contract_from_config(w3, telg_v2_address, telg_v2_json)
-        coordinator_v2 = C.load_contract_from_config(w3, coord_address, coord_json)
+        coordinator_v2 = None if context else C.load_contract_from_config(w3, coord_address, coord_json)
         return build_v2_cids_from_pre_partials(
             int(request_id), dv, acl, telg_v2, coordinator_v2, request_tuple
         )
@@ -757,6 +779,11 @@ def expire_pre_request_onchain(w3, request_id: int) -> bool:
     try:
         req_account = w3.eth.account.from_key(C.config.REQ_PRIVATE_KEY)
         telg_v2 = C.load_contract_from_config(w3, telg_v2_address, telg_v2_json)
+        vault = C.load_contract_from_config(w3, C.config.DV_ADDRESS, C.config.DV_JSON)
+        acl = C.load_contract_from_config(w3, C.config.ACL_ADDRESS, C.config.ACL_JSON)
+        _supported, context = read_pre_context(acl, vault, request_id)
+        if context is not None:
+            telg_v2 = original_pre_contract(telg_v2, acl, vault, context)
         fn = telg_v2.functions.expirePreRequest(int(request_id))
         try:
             gas_est = fn.estimate_gas({"from": req_account.address})
