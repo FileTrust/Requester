@@ -25,6 +25,7 @@ from . import req_log as L
 from . import req_progress as PROG
 from . import req_records as R
 from . import req_state as S
+from .ft_pre_context import read_pre_context
 from . import req_trusted as TRUST
 from . import req_txlog as TX
 from . import req_vaultmesh as VM
@@ -1176,6 +1177,14 @@ def _check_reusable_request(
 
         reward_addr = getattr(C.config, "REWARD_MANAGER_ADDRESS", "")
         reward_json = getattr(C.config, "REWARD_MANAGER_JSON", "")
+        if any(item.get('name') == 'getAccessRequestC1' for item in getattr(dv, 'abi', []) or []):
+            acl = C.load_contract_from_config(w3, C.config.ACL_ADDRESS, C.config.ACL_JSON)
+            supported, context = read_pre_context(acl, dv, prior_id)
+            if not supported:
+                raise RuntimeError('The funded-context deployment ABI is missing')
+            if context is None:
+                return None
+            reward_addr = context['rewards']
         if reward_addr and reward_json:
             rewards = C.load_contract_from_config(w3, reward_addr, reward_json)
             if rewards.functions.hasV2AccessEscrow(prior_id).call():
@@ -1186,6 +1195,8 @@ def _check_reusable_request(
         return None
 
     except Exception as exc:
+        if any(item.get('name') == 'getAccessRequestC1' for item in getattr(dv, 'abi', []) or []):
+            raise RuntimeError('Cannot verify the original PRE request; retry without creating another payment') from exc
         L.log(f"[Flow] Reuse check skipped: {exc}. Proceeding with new request.")
         return None
 
