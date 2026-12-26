@@ -77,8 +77,8 @@
     },
     "core/contracts/AccessControlFT.json": {
       "mode": 420,
-      "sha256": "6b3794fa591836b946219818b97f228fe8d85310653aa085696b9f8334deca92",
-      "size": 145705
+      "sha256": "ee7db29fd3c014ecf61909ea70a534d6f918a1e44695b352e3c61003216c4b70",
+      "size": 145704
     },
     "core/contracts/DataVault.json": {
       "mode": 420,
